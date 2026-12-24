@@ -12,4 +12,4 @@ Log.Info("Logging setup")
 ```
 
 ###### Install
-`go get github.com/abearinatrap/webhookLog@v0.1.5`
+`go get github.com/abearinatrap/webhookLog@latest`
