@@ -3,8 +3,7 @@ package webhookLog
 import (
 	"fmt"
 	"os"
-	"regexp"
-	"strings"
+	"sync"
 	"time"
 )
 
@@ -20,29 +19,42 @@ const (
 
 type Logger interface {
 	SetLevel(level LogLevel)
-	Debug(msg string, args ...interface{})
-	Info(msg string, args ...interface{})
-	Warn(msg string, args ...interface{})
-	Error(msg string, args ...interface{})
-	Fatal(msg string, args ...interface{})
+	Debug(msg string)
+	Info(msg string)
+	Warn(msg string)
+	Error(msg string)
+	Fatal(msg string)
+}
+
+var _ Logger = (*DefaultLogger)(nil)
+
+type logEntry struct {
+	message string
+	done    chan struct{}
 }
 
 type DefaultLogger struct {
-	name      string
-	key       string
-	url       string
-	level     LogLevel
-	queue     chan string
-	queueSize int
+	name string
+
+	mu    sync.RWMutex
+	url   string
+	level LogLevel
+
+	queueMu sync.Mutex
+	queue   chan logEntry
+	closed  bool
+	stopped chan struct{}
 }
 
-func NewDefaultLogger(name string, nkey string) *DefaultLogger {
+const webhookBaseURL = "https://discord.com/api/webhooks/"
+
+func NewDefaultLogger(name string, key string) *DefaultLogger {
 	l := &DefaultLogger{
-		level:     Info,
-		name:      name,
-		key:       nkey,
-		queueSize: 100,
-		url:       "https://discord.com/api/webhooks/" + nkey,
+		level:   Info,
+		name:    name,
+		queue:   make(chan logEntry, 100),
+		stopped: make(chan struct{}),
+		url:     webhookBaseURL + key,
 	}
 	go l.runBack()
 
@@ -50,80 +62,109 @@ func NewDefaultLogger(name string, nkey string) *DefaultLogger {
 }
 
 func (l *DefaultLogger) SetLevel(level LogLevel) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	l.level = level
 }
 
+func (l *DefaultLogger) enabled(level LogLevel) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.level <= level
+}
+
 func (l *DefaultLogger) SetKey(key string) {
-	l.key = key
-	l.url = "https://discord.com/api/webhooks/" + key
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.url = webhookBaseURL + key
+}
+
+func (l *DefaultLogger) webhookURL() string {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.url
+}
+
+func (l *DefaultLogger) enqueue(entry logEntry) bool {
+	l.queueMu.Lock()
+	defer l.queueMu.Unlock()
+	if l.closed {
+		return false
+	}
+	l.queue <- entry
+	return true
+}
+
+func (l *DefaultLogger) Flush() {
+	done := make(chan struct{})
+	if l.enqueue(logEntry{done: done}) {
+		<-done
+	} else {
+		<-l.stopped
+	}
+}
+
+func (l *DefaultLogger) Close() {
+	l.queueMu.Lock()
+	if !l.closed {
+		l.closed = true
+		close(l.queue)
+	}
+	l.queueMu.Unlock()
+	<-l.stopped
 }
 
 func (l *DefaultLogger) Debugf(msg string, args ...interface{}) {
-	if l.level <= Debug {
-		l.log(Debug, msg, args...)
-	}
+	l.logf(Debug, msg, args...)
 }
 
 func (l *DefaultLogger) Infof(msg string, args ...interface{}) {
-	if l.level <= Info {
-		l.log(Info, msg, args...)
-	}
+	l.logf(Info, msg, args...)
 }
 
 func (l *DefaultLogger) Warnf(msg string, args ...interface{}) {
-	if l.level <= Warn {
-		l.log(Warn, msg, args...)
-	}
+	l.logf(Warn, msg, args...)
 }
 
 func (l *DefaultLogger) Errorf(msg string, args ...interface{}) {
-	if l.level <= Error {
-		l.log(Error, msg, args...)
-	}
+	l.logf(Error, msg, args...)
 }
 
 func (l *DefaultLogger) Fatalf(msg string, args ...interface{}) {
-	if l.level <= Fatal {
-		l.log(Fatal, msg, args...)
-		os.Exit(1)
-	}
+	l.logf(Fatal, msg, args...)
 }
 
 func (l *DefaultLogger) Debug(msg string) {
-	l.Debugf(msg)
+	l.Debugf("%s", msg)
 }
 
 func (l *DefaultLogger) Info(msg string) {
-	l.Infof(msg)
+	l.Infof("%s", msg)
 }
 
 func (l *DefaultLogger) Warn(msg string) {
-	l.Warnf(msg)
+	l.Warnf("%s", msg)
 }
 
 func (l *DefaultLogger) Error(msg string) {
-	l.Errorf(msg)
+	l.Errorf("%s", msg)
 }
 
 func (l *DefaultLogger) Fatal(msg string) {
-	l.Fatalf(msg)
+	l.Fatalf("%s", msg)
 }
 
-func (l *DefaultLogger) log(level LogLevel, msg string, args ...interface{}) {
-	msg = fmt.Sprintf(msg, args...)
-	msg = replaceAllNewline(msg, "\\n")
-	formattedMsg := fmt.Sprintf("[%s] [%s] %s \\n", time.Now().Format(time.RFC3339), levelToString(level), msg)
-	l.queue <- formattedMsg
-}
-
-func replaceAllNewline(in string, r string) string {
-	re := regexp.MustCompile("\\n")
-	reCR := regexp.MustCompile("\r")
-
-	db := strings.ReplaceAll(in, "\\", "\\\\") // replace \ with \\
-	rmP := strings.ReplaceAll(db, "%", "%%")   // replace % with \% (fmt.sprintf will recognize %)
-	noCR := reCR.ReplaceAllString(rmP, "")     // remove carriage returns
-	return re.ReplaceAllString(noCR, r)
+func (l *DefaultLogger) logf(level LogLevel, format string, args ...interface{}) {
+	if !l.enabled(level) {
+		return
+	}
+	msg := fmt.Sprintf(format, args...)
+	formatted := fmt.Sprintf("[%s] [%s] %s\n", time.Now().Format(time.RFC3339), levelToString(level), msg)
+	l.enqueue(logEntry{message: formatted})
+	if level == Fatal {
+		l.Flush()
+		os.Exit(1)
+	}
 }
 
 func levelToString(level LogLevel) string {

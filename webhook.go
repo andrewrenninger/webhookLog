@@ -2,61 +2,13 @@ package webhookLog
 
 import (
 	"bytes"
-	"fmt"
-	"io/ioutil"
+	"encoding/json"
+	"io"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 )
-
-const logPrefix = "WebhookLog: "
-
-func log(s string) {
-	fmt.Printf("%s%s", logPrefix, s)
-}
-
-func logf(s string, args ...interface{}) {
-	message := fmt.Sprintf(s, args...)
-	fmt.Printf("%s%s", logPrefix, message)
-}
-
-type string_pair struct {
-	fi string
-	se string
-}
-
-func makeRequest(method string, s string, headers []string_pair, body []byte) (bodyr []byte, resheader http.Header, StatusCode int, ok bool) {
-	ok = true
-	req, err := http.NewRequest(method, s, bytes.NewBuffer(body))
-	if err != nil {
-		log(err.Error())
-		ok = false
-		return
-	}
-
-	for _, header := range headers {
-		req.Header.Set(header.fi, header.se)
-	}
-
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		log(err.Error())
-		ok = false
-		return
-	}
-	defer resp.Body.Close()
-	StatusCode = resp.StatusCode
-	resheader = resp.Header
-
-	bodyr, err = ioutil.ReadAll(resp.Body)
-	if err != nil {
-		log(err.Error())
-		ok = false
-	}
-
-	return
-}
 
 type TimeProvider struct {
 	mu   sync.Mutex
@@ -75,47 +27,64 @@ func (tp *TimeProvider) Set(t time.Time) {
 	tp.time = t
 }
 
-var tlock TimeProvider
+var webhookClient = &http.Client{
+	Timeout: 10 * time.Second,
+	// Never forward log contents to a redirect target.
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
-const waitTime = 70
-
-func (l *DefaultLogger) sendMessage(message string) (alterm string, request_code int) {
-	// returns alterm, good_request
-	const MAX_MESSAGE_SIZE = 2000
-	var messageToSend string
-	stored := tlock.Stored()
-	elapsed := time.Since(stored)
-	if elapsed < time.Duration(waitTime)*time.Millisecond {
-		alterm = message
-		request_code = 418
-		return
+func (l *DefaultLogger) postMessage(message string) (status int, retryAfter time.Duration) {
+	payload, err := json.Marshal(struct {
+		Content  string `json:"content"`
+		Username string `json:"username"`
+	}{message, l.name})
+	if err != nil {
+		return 0, 0
 	}
 
-	headers := []string_pair{{fi: "Content-Type", se: "application/json"}}
-	if len(message) > MAX_MESSAGE_SIZE {
-		alterm = message[MAX_MESSAGE_SIZE:]
-		messageToSend = message[:MAX_MESSAGE_SIZE]
-	} else {
-		alterm = ""
-		messageToSend = message[:]
+	resp, err := webhookClient.Post(l.webhookURL(), "application/json", bytes.NewReader(payload))
+	if err != nil {
+		return 0, 0
 	}
-	logf("Current msg size: %d\n", len(alterm))
-	newmessage := "{\"content\":\"" + messageToSend + "\",\"username\":\"" + l.name + "\"}"
-	_, _, StatusCode, ok := makeRequest("POST", l.url, headers, []byte(newmessage))
-	if !ok {
-		log("error when making request")
-		alterm = message
-		request_code = 400
-		return
-	}
+	defer resp.Body.Close()
 
-	if StatusCode >= 300 {
-		logf(messageToSend+"\n%d %v\n", StatusCode, ok)
-		alterm = message
-	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+	return resp.StatusCode, webhookDelay(resp.StatusCode, resp.Header, body)
+}
 
-	tlock.Set(time.Now())
-	logf(messageToSend+"\n%d %v\n", StatusCode, ok)
-	request_code = StatusCode
-	return
+func webhookDelay(status int, headers http.Header, body []byte) time.Duration {
+	if value := headers.Get("Retry-After"); value != "" {
+		if delay := delaySeconds(value); delay > 0 {
+			return delay
+		}
+		if when, err := http.ParseTime(value); err == nil {
+			if delay := time.Until(when); delay > 0 {
+				return delay
+			}
+		}
+	}
+	if status == http.StatusTooManyRequests {
+		var limit struct {
+			RetryAfter json.Number `json:"retry_after"`
+		}
+		if json.Unmarshal(body, &limit) == nil {
+			if delay := delaySeconds(limit.RetryAfter.String()); delay > 0 {
+				return delay
+			}
+		}
+	}
+	if headers.Get("X-RateLimit-Remaining") == "0" {
+		return delaySeconds(headers.Get("X-RateLimit-Reset-After"))
+	}
+	return 0
+}
+
+func delaySeconds(value string) time.Duration {
+	seconds, err := strconv.ParseFloat(value, 64)
+	if err == nil && seconds > 0 && seconds < (1<<63)/float64(time.Second) {
+		return time.Duration(seconds * float64(time.Second))
+	}
+	return 0
 }
